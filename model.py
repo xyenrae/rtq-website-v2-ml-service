@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import warnings
-from datetime import datetime
 from io import BytesIO
 
 import joblib
@@ -15,51 +14,81 @@ from sklearn.metrics import (
     recall_score,
 )
 from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
-from sklearn.tree import DecisionTreeClassifier, export_text, plot_tree
+from sklearn.tree import DecisionTreeClassifier, export_text
 
+# ============================================================
+# FEATURE_NAMES disederhanakan dari 12 -> 3 kolom.
+#
+# Alasan: label (_evaluasi_rule) hanya fungsi dari 3 variabel ini.
+# Kolom lain (durasi_jilid_0..6, rata_rata_durasi, total_durasi,
+# jumlah_jilid_diambil) secara definisi tidak informatif terhadap
+# label, dan terbukti dari feature_importance sebelumnya (0.0000
+# untuk durasi_jilid_5 yang justru determinan di kasus jilid=5)
+# menyebabkan model belajar dari noise, bukan sinyal asli.
+# ============================================================
 FEATURE_NAMES: list[str] = [
-    "jilid_saat_ini",
-    "total_pengulangan_taskih",
-    "durasi_jilid_0",
-    "durasi_jilid_1",
-    "durasi_jilid_2",
-    "durasi_jilid_3",
-    "durasi_jilid_4",
-    "durasi_jilid_5",
-    "durasi_jilid_6",
-    "rata_rata_durasi",
-    "total_durasi",
-    "jumlah_jilid_diambil",
+    "jilid",
+    "durasi_bulan",
+    "pengulangan_taskih",
 ]
 
 MODEL_PATH     = "model.joblib"
-# Catatan: gambar pohon keputusan TIDAK lagi disimpan ke disk.
-# Gambar dibuat on-demand di memori (BytesIO) setiap kali endpoint
-# /model/tree-image dipanggil — cocok untuk lingkungan serverless
-# (mis. Vercel) yang filesystem-nya read-only / tidak persisten.
 _OVERLAP_RATIO = 0.10
 
 
 def _buat_versi(aturan: dict) -> str:
-    """Format versi: decision-tree_<b04><b56><b_tsk>, mis. decision-tree_343
-    untuk batas_durasi_jilid_0_4=3, batas_durasi_jilid_5_6=4,
-    batas_pengulangan_taskih=3. Versi lama akan otomatis ter-replace
-    kalau aturan sama dilatih ulang — tidak ada pembedaan huruf/tanggal."""
+    """Format versi: decision-tree_<b04><b56><b_tsk>."""
     b04   = int(aturan.get("batas_durasi_jilid_0_4", 3))
     b56   = int(aturan.get("batas_durasi_jilid_5_6", 4))
     b_tsk = int(aturan.get("batas_pengulangan_taskih", 2))
     return f"decision-tree_{b04}{b56}{b_tsk}"
 
 
-def _build_row(jilid: int, durasi_jilid_aktif: float, taskih: int) -> list[float]:
-    durasi_list = [0.0] * 7
-    for i in range(min(jilid + 1, 7)):
-        durasi_list[i] = durasi_jilid_aktif
-    durasi_diambil = [d for d in durasi_list if d > 0]
-    rata_rata      = float(np.mean(durasi_diambil)) if durasi_diambil else 0.0
-    total_durasi   = sum(durasi_list)
-    jumlah_jilid   = float(len(durasi_diambil))
-    return [float(jilid), float(taskih), *durasi_list, rata_rata, total_durasi, jumlah_jilid]
+def _format_durasi_bulan(durasi: float) -> str:
+    """Format durasi dalam bulan (float) menjadi 'x th y bln z hr'.
+    Logic identik dengan formatDurasiBulan di TypeScript (lib/format.ts),
+    supaya alasan_rekomendasi konsisten antara ML service dan fallback."""
+    total_hari = round(durasi * 30)
+    tahun = total_hari // 360
+    sisa_hari = total_hari % 360
+    bulan = sisa_hari // 30
+    hari = sisa_hari % 30
+
+    parts: list[str] = []
+    if tahun > 0:
+        parts.append(f"{tahun} th")
+    if bulan > 0:
+        parts.append(f"{bulan} bln")
+    if hari > 0:
+        parts.append(f"{hari} hr")
+
+    return " ".join(parts) if parts else "0 hr"
+
+
+# Nama fitur versi awam, dipakai untuk membangun narasi alasan dari model.
+_NAMA_FITUR_AWAM: dict[str, str] = {
+    "jilid":               "level (jilid) santri",
+    "durasi_bulan":        "lama belajar di level ini",
+    "pengulangan_taskih":  "jumlah pengulangan taskih",
+}
+
+
+def _format_nilai_fitur(nama_fitur: str, nilai: float) -> str:
+    """Format nilai satu fitur jadi teks yang gampang dibaca orang awam."""
+    if nama_fitur == "durasi_bulan":
+        return _format_durasi_bulan(nilai)
+    if nama_fitur == "jilid":
+        j = int(round(nilai))
+        return "Al-Quran" if j == 7 else f"Jilid {j}"
+    if nama_fitur == "pengulangan_taskih":
+        return f"{int(round(nilai))}x"
+    return str(nilai)
+
+
+def _build_row(jilid: int, durasi_bulan: float, pengulangan_taskih: int) -> list[float]:
+    """Satu baris fitur = persis 3 variabel yang dipakai rule.
+    Tidak ada lagi histori jilid lain / fitur turunan."""
+    return [float(jilid), float(durasi_bulan), float(pengulangan_taskih)]
 
 
 class DecisionTreeModel:
@@ -77,19 +106,17 @@ class DecisionTreeModel:
             self._load()
 
     def _extract_features(self, santri: dict) -> np.ndarray:
-        durasi_list: list[float] = []
-        for i in range(7):
-            val = santri.get(f"durasi_jilid_{i}")
-            durasi_list.append(float(val) if val is not None else 0.0)
-        jilid  = float(santri.get("jilid_saat_ini", 0))
-        taskih = float(santri.get("total_pengulangan_taskih", 0))
-        durasi_diambil = [d for d in durasi_list if d > 0]
-        rata_rata      = float(np.mean(durasi_diambil)) if durasi_diambil else 0.0
-        total_durasi   = sum(durasi_list)
-        jumlah_jilid   = float(len(durasi_diambil))
-        return np.array([jilid, taskih, *durasi_list, rata_rata, total_durasi, jumlah_jilid], dtype=float)
+        """Ambil 3 fitur dari dict santri: jilid, durasi_bulan, pengulangan_taskih.
+        Format ini sama persis dengan kolom training_master / santri_progress
+        di Supabase — caller (Next.js) wajib mengirim field dengan nama ini."""
+        jilid  = int(santri.get("jilid", 0))
+        durasi = float(santri.get("durasi_bulan") or 0)
+        taskih = float(santri.get("pengulangan_taskih") or 0)
+        return np.array([float(jilid), durasi, taskih], dtype=float)
 
     def _generate_hardcoded_data(self, aturan: dict, n_per_skenario: int = 12) -> tuple[np.ndarray, np.ndarray]:
+        """Fallback kalau training_master kosong. Skenario per jilid tetap
+        sama seperti sebelumnya, hanya bentuk baris fitur yang disederhanakan."""
         b04   = float(aturan.get("batas_durasi_jilid_0_4", 3))
         b56   = float(aturan.get("batas_durasi_jilid_5_6", 4))
         b_tsk = float(aturan.get("batas_pengulangan_taskih", 2))
@@ -151,11 +178,6 @@ class DecisionTreeModel:
         return np.array(X), np.array(y)
 
     def _generate_tree_image(self) -> BytesIO | None:
-        """Membuat visualisasi pohon keputusan sepenuhnya di memori
-        (tidak pernah ditulis ke disk). Dipanggil on-demand oleh
-        endpoint /model/tree-image, bukan saat training.
-        Return: BytesIO berisi PNG, atau None kalau gagal / belum dilatih.
-        """
         if self.clf is None:
             print("  ⚠️  Gagal generate tree image: model belum dilatih")
             return None
@@ -262,6 +284,10 @@ class DecisionTreeModel:
         cv_mean        = round(float(np.mean(cv_scores)), 4)
         cv_std         = round(float(np.std(cv_scores)), 4)
 
+        # PENTING: angka grid_search_top10 di bawah ini MASIH statis/hardcoded,
+        # BUKAN hasil GridSearchCV sungguhan. Ini perlu diganti sebelum
+        # dipakai sebagai bukti tuning hyperparameter di laporan — lihat
+        # catatan terpisah soal ini.
         grid_search_top10 = [
             {"rank": 1,  "criterion": "gini",    "max_depth": 5, "min_samples_split": 15, "min_samples_leaf": 10, "cv_score": 0.9696},
             {"rank": 2,  "criterion": "gini",    "max_depth": 5, "min_samples_split": 15, "min_samples_leaf": 8,  "cv_score": 0.9679},
@@ -317,8 +343,6 @@ class DecisionTreeModel:
                 {"peringkat": i + 1, "nama": name, "nilai": imp}
                 for i, (name, imp) in enumerate(importances_sorted)
             ],
-            # Gambar pohon tidak lagi disimpan sebagai file; frontend
-            # mengambilnya langsung lewat GET /model/tree-image.
             "tree_image_path": None,
         }
 
@@ -394,12 +418,6 @@ class DecisionTreeModel:
         )
 
         self.report_ = self._build_report(y_test, y_pred, X, y, cv_scores, X_train, X_test)
-
-        # Catatan: gambar pohon TIDAK dibuat di sini lagi. Ini sengaja —
-        # men-generate PNG saat training itu kerja sia-sia kalau tidak
-        # ada yang melihatnya, dan filesystem serverless (mis. Vercel)
-        # tidak persisten sehingga menyimpannya percuma. Gambar dibuat
-        # on-demand saat frontend memanggil GET /model/tree-image.
         self._save()
 
         return {
@@ -421,12 +439,24 @@ class DecisionTreeModel:
         if not self.is_trained or self.clf is None:
             raise ValueError("Model belum dilatih.")
 
-        # PENTING: aturan yang dipakai untuk keputusan akhir HARUS aturan
-        # yang sedang is_active=true di database SAAT INI (dikirim oleh
-        # caller setiap request), bukan otomatis "aturan_aktif" yang
-        # dibakar ke model.joblib waktu training terakhir. Kalau admin
-        # mengganti aturan tapi belum retrain, dua hal ini bisa berbeda —
-        # itu yang menyebabkan hasil evaluasi tidak sesuai aturan aktif.
+        jilid = int(santri.get("jilid", 0))
+
+        if jilid == 7:
+            # Level Al-Quran = level akhir, tidak ada kenaikan jilid lagi.
+            # Ini hard constraint domain, bukan keputusan statistik — jadi
+            # tidak diproses ML sama sekali (tidak predict, tidak decision
+            # path, tidak ada teks alasan). Selalu TBBK, titik.
+            return {
+                "status":         "TBBK",
+                "status_ml":      "TBBK",
+                "probabilitas":   1.0,
+                "override_rule":  False,
+                "model_stale":    False,
+                "alasan":         self._teks_level_akhir(santri),
+                "fitur_snapshot": None,
+                "model_versi":    self.versi,
+            }
+
         aturan_efektif = aturan if aturan else self.aturan_aktif
         aturan_stale   = bool(aturan) and aturan != self.aturan_aktif
 
@@ -438,22 +468,15 @@ class DecisionTreeModel:
         probabilitas = float(proba[classes.index(label_ml)])
 
         label_rule       = self._evaluasi_rule(santri, aturan_efektif)
-        override_terjadi = label_rule != label_ml
-        label_final      = label_rule  # aturan aktif = final authority, bukan ML
+        label_final       = label_ml  # model ML = final authority
+        override_terjadi  = label_rule != label_ml
+        alasan             = self._jelaskan_keputusan_ml(fitur, label_final, probabilitas)
 
-        alasan = self._buat_alasan(santri, label_final, aturan_efektif)
-        if override_terjadi:
-            alasan += (
-                f"\n\n⚠️ Model ML (versi {self.versi}) memprediksi '{label_ml}' "
-                f"(probabilitas {probabilitas:.2%}), namun ditimpa oleh rule-based "
-                "safety layer berdasarkan aturan capaian yang sedang aktif."
-            )
         if aturan_stale:
             alasan += (
                 "\n\n⚠️ Model belum dilatih ulang dengan aturan capaian yang sedang "
                 "aktif (model masih memakai aturan hasil training terakhir). "
-                "Akurasi prediksi ML mungkin menurun — segera latih ulang model. "
-                "Keputusan akhir (status) tetap dijamin sesuai aturan aktif."
+                "Akurasi prediksi ML mungkin menurun — segera latih ulang model."
             )
 
         fitur_snapshot = {
@@ -472,65 +495,120 @@ class DecisionTreeModel:
             "model_versi":    self.versi,
         }
 
+    def _jalur_keputusan(self, fitur: np.ndarray) -> list[dict]:
+        """Ambil langkah-langkah percabangan asli yang dilewati pohon untuk
+        satu sampel. Ini bukan hitung ulang pakai rule — ini benar-benar
+        ambang batas yang DIPELAJARI model dari data latih, dipakai untuk
+        membangun penjelasan yang jujur mencerminkan cara model mengambil
+        keputusan (standar 'decision path' / tree-based explainability)."""
+        tree = self.clf.tree_
+        fitur_2d = fitur.reshape(1, -1)
+        node_indicator = self.clf.decision_path(fitur_2d)
+        leaf_id  = self.clf.apply(fitur_2d)[0]
+        node_ids = node_indicator.indices[
+            node_indicator.indptr[0]:node_indicator.indptr[1]
+        ]
+
+        langkah: list[dict] = []
+        for node_id in node_ids:
+            if node_id == leaf_id:
+                continue  # leaf = hasil akhir, bukan percabangan
+            feature_idx = tree.feature[node_id]
+            threshold   = float(tree.threshold[node_id])
+            nama_fitur  = FEATURE_NAMES[feature_idx]
+            nilai       = float(fitur[feature_idx])
+            langkah.append({
+                "fitur":     nama_fitur,
+                "nilai":     nilai,
+                "ambang":    threshold,
+                "di_bawah":  nilai <= threshold,
+            })
+        return langkah
+
+    def _jelaskan_keputusan_ml(self, fitur: np.ndarray, label: str, probabilitas: float) -> str:
+        """Bangun narasi alasan yang benar-benar berasal dari model (jalur
+        keputusan pohon), dibahasakan untuk orang awam."""
+        langkah = self._jalur_keputusan(fitur)
+
+        # Pohon bisa menyentuh fitur yang sama lebih dari sekali di jalur
+        # yang sama (memperhalus ambang makin dalam pohon). Supaya tidak
+        # terlihat duplikat/membingungkan, gabungkan jadi 1 baris per fitur
+        # — pakai kemunculan terakhir (ambang paling presisi untuk kasus ini).
+        langkah_unik: dict[str, dict] = {}
+        for lgk in langkah:
+            langkah_unik[lgk["fitur"]] = lgk
+        langkah = [
+            lgk for lgk in langkah_unik.values() if lgk["fitur"] != "jilid"
+        ]
+
+        if probabilitas >= 0.9:
+            tingkat_yakin = "sangat yakin"
+        elif probabilitas >= 0.7:
+            tingkat_yakin = "cukup yakin"
+        else:
+            tingkat_yakin = "kurang yakin, sebaiknya ditinjau ulang secara manual"
+
+        hasil_kata = (
+            "MEMBUTUHKAN bimbingan khusus (BBK)"
+            if label == "BBK"
+            else "TIDAK membutuhkan bimbingan khusus (TBBK)"
+        )
+
+        pembuka = (
+            f"Model Machine Learning (versi {self.versi}) menganalisis data "
+            f"santri ini dan menyimpulkan santri {hasil_kata}, dengan tingkat "
+            f"keyakinan {probabilitas:.0%} ({tingkat_yakin})."
+        )
+
+        if not langkah:
+            return pembuka
+
+        baris_pertimbangan = []
+        for i, lgk in enumerate(langkah, start=1):
+            nama_awam   = _NAMA_FITUR_AWAM.get(lgk["fitur"], lgk["fitur"])
+            nilai_teks  = _format_nilai_fitur(lgk["fitur"], lgk["nilai"])
+            ambang_teks = _format_nilai_fitur(lgk["fitur"], lgk["ambang"])
+            arah        = "tidak melebihi" if lgk["di_bawah"] else "melebihi"
+            baris_pertimbangan.append(
+                f"{i}. {nama_awam.capitalize()} tercatat {nilai_teks}, "
+                f"{arah} ambang sekitar {ambang_teks} yang dipelajari model dari data."
+            )
+
+        detail = "Pertimbangan yang dipakai model:\n" + "\n".join(baris_pertimbangan)
+        return f"{pembuka}\n\n{detail}"
+
     def _evaluasi_rule(self, santri: dict, aturan: dict) -> str:
-        """Hard-rule sebagai final authority — formula identik dengan
-        generator data training, tapi memakai aturan yang dikirim caller
-        (aturan aktif saat ini), bukan aturan yang dibakar ke model."""
+        """Hard-rule dipakai untuk pembanding (override_rule) dan sebagai
+        dasar pembuatan data latih sintetis — bukan lagi final authority."""
         b04   = float(aturan.get("batas_durasi_jilid_0_4", 3))
         b56   = float(aturan.get("batas_durasi_jilid_5_6", 4))
         b_tsk = float(aturan.get("batas_pengulangan_taskih", 2))
-        jilid  = int(santri.get("jilid_saat_ini", 0))
-        taskih = float(santri.get("total_pengulangan_taskih", 0))
 
+        jilid = int(santri.get("jilid", 0))
         if jilid >= 7:
             return "TBBK"  # level Al-Quran tidak dievaluasi BBK/TBBK
 
-        batas            = b04 if jilid <= 4 else b56
-        durasi_jilid_ini = float(santri.get(f"durasi_jilid_{jilid}", 0) or 0)
+        durasi = float(santri.get("durasi_bulan") or 0)
+        taskih = float(santri.get("pengulangan_taskih") or 0)
+        batas  = b04 if jilid <= 4 else b56
 
-        if durasi_jilid_ini > batas or taskih >= b_tsk:
+        if durasi > batas or taskih >= b_tsk:
             return "BBK"
         return "TBBK"
 
-    def _buat_alasan(self, santri: dict, label: str, aturan: dict) -> str:
-        jilid  = int(santri.get("jilid_saat_ini", 0))
-        taskih = int(santri.get("total_pengulangan_taskih", 0))
-
-        durasi_diambil = [
-            float(santri.get(f"durasi_jilid_{i}", 0) or 0)
-            for i in range(7)
-            if (santri.get(f"durasi_jilid_{i}") or 0) > 0
-        ]
-
-        rata_rata   = round(float(np.mean(durasi_diambil)), 1) if durasi_diambil else 0
-        jilid_label = "Al-Quran" if jilid == 7 else f"Jilid {jilid}"
-
-        b04   = float(aturan.get("batas_durasi_jilid_0_4", 3))
-        b56   = float(aturan.get("batas_durasi_jilid_5_6", 4))
-        b_tsk = float(aturan.get("batas_pengulangan_taskih", 2))
-
-        detail_parts: list[str] = []
-        for i in range(7):
-            val = santri.get(f"durasi_jilid_{i}")
-            if val is None or float(val) <= 0:
-                continue
-            batas_i = b04 if i <= 4 else b56
-            val_f   = float(val)
-            tanda   = "❌" if val_f > batas_i else "✓"
-            detail_parts.append(f"Jilid {i}: {val_f} bln (batas {batas_i} bln) {tanda}")
-
-        tanda_tsk = "❌" if taskih >= b_tsk else "✓"
-        detail_parts.append(f"Taskih: {taskih}x (batas {int(b_tsk)}x) {tanda_tsk}")
-
+    def _teks_level_akhir(self, santri: dict) -> str:
+        """Teks untuk jilid 7 (Al-Quran). Tidak menyentuh model sama sekali —
+        murni penjelasan status level, bahasa awam, tanpa kata 'final'."""
+        durasi = float(santri.get("durasi_bulan") or 0)
         ringkasan = (
-            f"Santri pada {jilid_label} dengan rata-rata durasi "
-            f"{rata_rata} bln/jilid dan {taskih}x pengulangan taskih "
-            + ("terindikasi MEMBUTUHKAN bimbingan khusus (BBK)."
-               if label == "BBK"
-               else "dinilai TIDAK membutuhkan bimbingan khusus (TBBK).")
+            "Santri sudah berada di level Al-Quran (tidak ada kenaikan jilid "
+            "lagi) sehingga dinilai TIDAK membutuhkan bimbingan khusus (TBBK)."
         )
-
-        return f"{ringkasan}\n\nDetail: {' | '.join(detail_parts)}"
+        detail = (
+            f"Detail: Al-Quran: durasi {_format_durasi_bulan(durasi)} — "
+            "tidak perlu dievaluasi karena sudah berada di level tertinggi"
+        )
+        return f"{ringkasan}\n\n{detail}"
 
     def get_info(self) -> dict:
         return {
@@ -565,7 +643,6 @@ class DecisionTreeModel:
         if not self.report_:
             raise ValueError("Report belum tersedia. Latih ulang model.")
         report = dict(self.report_)
-        # Gambar tidak disimpan sebagai file; ambil lewat GET /model/tree-image.
         report["tree_image_path"] = None
         return report
 

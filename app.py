@@ -111,15 +111,7 @@ def feature_importance():
 @app.get("/model/report")
 def model_report():
     """
-    Mengembalikan laporan lengkap hasil pelatihan model sesuai Bab 4.1.3:
-    - Konfigurasi parameter (Tabel 4.4)
-    - Grid Search top-10 (Tabel 4.5)
-    - Distribusi dataset stratified split (Tabel 4.6)
-    - Hasil evaluasi hold-out: akurasi, presisi, recall, F1 (Tabel 4.7)
-    - Hasil 5-fold cross validation per fold (Tabel 4.8)
-    - Confusion matrix TP/FN/FP/TN (Tabel 4.9)
-    - Feature importance terurut (Tabel 4.10)
-    - tree_image_path selalu null — ambil gambar lewat GET /model/tree-image (Gambar 4.8)
+    Mengembalikan laporan lengkap hasil pelatihan model sesuai Bab 4.1.3.
     """
     try:
         return jsonify(_model.get_report())
@@ -130,10 +122,8 @@ def model_report():
 @app.get("/model/tree-image")
 def tree_image():
     """
-    Mengembalikan file PNG visualisasi pohon keputusan (Gambar 4.8),
-    di-generate on-demand di memori (BytesIO) — TIDAK pernah ditulis
-    ke disk. Cocok untuk lingkungan serverless (mis. Vercel) yang
-    filesystem-nya read-only / tidak persisten.
+    Mengembalikan file PNG visualisasi pohon keputusan, di-generate
+    on-demand di memori (BytesIO) — TIDAK pernah ditulis ke disk.
     """
     if not _model.is_trained:
         return jsonify({"error": "Model belum dilatih."}), 404
@@ -154,7 +144,6 @@ def tree_image():
 def tree_text():
     """
     Mengembalikan representasi teks ASCII dari pohon keputusan.
-    Berguna untuk debugging atau tampilan alternatif di frontend.
     """
     try:
         return jsonify({"tree_text": _model.get_tree_text()})
