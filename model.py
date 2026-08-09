@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import os
 import warnings
+from collections import Counter
 from io import BytesIO
 
 import joblib
 import numpy as np
+from supabase import create_client, Client
 from sklearn.metrics import (
     accuracy_score,
     confusion_matrix,
@@ -13,31 +15,73 @@ from sklearn.metrics import (
     precision_score,
     recall_score,
 )
-from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
+from sklearn.model_selection import (
+    GridSearchCV,
+    StratifiedKFold,
+    cross_val_score,
+    train_test_split,
+)
 from sklearn.tree import DecisionTreeClassifier, export_text
 
-# ============================================================
-# FEATURE_NAMES disederhanakan dari 12 -> 3 kolom.
-#
-# Alasan: label (_evaluasi_rule) hanya fungsi dari 3 variabel ini.
-# Kolom lain (durasi_jilid_0..6, rata_rata_durasi, total_durasi,
-# jumlah_jilid_diambil) secara definisi tidak informatif terhadap
-# label, dan terbukti dari feature_importance sebelumnya (0.0000
-# untuk durasi_jilid_5 yang justru determinan di kasus jilid=5)
-# menyebabkan model belajar dari noise, bukan sinyal asli.
-# ============================================================
 FEATURE_NAMES: list[str] = [
     "jilid",
     "durasi_bulan",
     "pengulangan_taskih",
 ]
 
-MODEL_PATH     = "model.joblib"
-_OVERLAP_RATIO = 0.10
+# Model disimpan langsung ke Supabase Storage lewat BytesIO — tidak pernah
+# ditulis ke disk lokal. Ini menghindari ketergantungan pada folder /tmp
+# yang tidak selalu ada/writable di semua environment (Vercel, Windows, dll).
+SUPABASE_URL          = os.environ.get("SUPABASE_URL")
+SUPABASE_SERVICE_KEY  = os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
+SUPABASE_BUCKET       = os.environ.get("SUPABASE_MODEL_BUCKET", "models")
+SUPABASE_MODEL_KEY    = "model.joblib"
+
+# Ruang pencarian hyperparameter untuk GridSearchCV. class_weight dan
+# random_state sengaja tidak dimasukkan grid — keduanya kebutuhan domain
+# (data timpang BBK/TBBK) dan reproducibility, bukan sesuatu yang perlu
+# "dicari". n_jobs=1 di GridSearchCV (bukan -1) karena serverless Vercel
+# cuma dapat 1 vCPU; paralelisme proses malah nambah overhead.
+_PARAM_GRID: dict[str, list] = {
+    "criterion":          ["gini", "entropy"],
+    "max_depth":          [3, 4, 5, 6],
+    "min_samples_split":  [10, 12, 15, 20],
+    "min_samples_leaf":   [6, 8, 10],
+}
+
+
+def _get_supabase_client() -> Client | None:
+    if not SUPABASE_URL or not SUPABASE_SERVICE_KEY:
+        return None
+    return create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
+
+
+def _pilih_n_splits(y: np.ndarray, target: int = 5) -> int:
+    """StratifiedKFold butuh n_splits <= jumlah anggota kelas paling sedikit.
+    Turunkan otomatis di bawah target kalau dataset (terutama data_latih
+    real yang baru sedikit) belum cukup besar untuk 5-fold."""
+    counts = Counter(y)
+    if not counts:
+        return 2
+    return max(2, min(target, min(counts.values())))
+
+
+def _top10_dari_grid(grid: GridSearchCV) -> list[dict]:
+    """Ambil 10 kombinasi hyperparameter terbaik dari hasil GridSearchCV
+    yang benar-benar dijalankan (cv_results_), bukan angka statis."""
+    hasil = grid.cv_results_
+    kombinasi = sorted(
+        zip(hasil["params"], hasil["mean_test_score"]),
+        key=lambda item: item[1],
+        reverse=True,
+    )[:10]
+    return [
+        {"rank": i + 1, "cv_score": round(float(score), 4), **params}
+        for i, (params, score) in enumerate(kombinasi)
+    ]
 
 
 def _buat_versi(aturan: dict) -> str:
-    """Format versi: decision-tree_<b04><b56><b_tsk>."""
     b04   = int(aturan.get("batas_durasi_jilid_0_4", 3))
     b56   = int(aturan.get("batas_durasi_jilid_5_6", 4))
     b_tsk = int(aturan.get("batas_pengulangan_taskih", 2))
@@ -45,9 +89,7 @@ def _buat_versi(aturan: dict) -> str:
 
 
 def _format_durasi_bulan(durasi: float) -> str:
-    """Format durasi dalam bulan (float) menjadi 'x th y bln z hr'.
-    Logic identik dengan formatDurasiBulan di TypeScript (lib/format.ts),
-    supaya alasan_rekomendasi konsisten antara ML service dan fallback."""
+    """Konsisten dengan formatDurasiBulan di lib/format.ts (TypeScript)."""
     total_hari = round(durasi * 30)
     tahun = total_hari // 360
     sisa_hari = total_hari % 360
@@ -65,7 +107,6 @@ def _format_durasi_bulan(durasi: float) -> str:
     return " ".join(parts) if parts else "0 hr"
 
 
-# Nama fitur versi awam, dipakai untuk membangun narasi alasan dari model.
 _NAMA_FITUR_AWAM: dict[str, str] = {
     "jilid":               "level (jilid) santri",
     "durasi_bulan":        "lama belajar di level ini",
@@ -74,7 +115,6 @@ _NAMA_FITUR_AWAM: dict[str, str] = {
 
 
 def _format_nilai_fitur(nama_fitur: str, nilai: float) -> str:
-    """Format nilai satu fitur jadi teks yang gampang dibaca orang awam."""
     if nama_fitur == "durasi_bulan":
         return _format_durasi_bulan(nilai)
     if nama_fitur == "jilid":
@@ -83,12 +123,6 @@ def _format_nilai_fitur(nama_fitur: str, nilai: float) -> str:
     if nama_fitur == "pengulangan_taskih":
         return f"{int(round(nilai))}x"
     return str(nilai)
-
-
-def _build_row(jilid: int, durasi_bulan: float, pengulangan_taskih: int) -> list[float]:
-    """Satu baris fitur = persis 3 variabel yang dipakai rule.
-    Tidak ada lagi histori jilid lain / fitur turunan."""
-    return [float(jilid), float(durasi_bulan), float(pengulangan_taskih)]
 
 
 class DecisionTreeModel:
@@ -102,80 +136,13 @@ class DecisionTreeModel:
         self.cv_scores_:           list[float] = []
         self.report_: dict = {}
 
-        if os.path.exists(MODEL_PATH):
-            self._load()
+        self._load()
 
     def _extract_features(self, santri: dict) -> np.ndarray:
-        """Ambil 3 fitur dari dict santri: jilid, durasi_bulan, pengulangan_taskih.
-        Format ini sama persis dengan kolom training_master / santri_progress
-        di Supabase — caller (Next.js) wajib mengirim field dengan nama ini."""
         jilid  = int(santri.get("jilid", 0))
         durasi = float(santri.get("durasi_bulan") or 0)
         taskih = float(santri.get("pengulangan_taskih") or 0)
         return np.array([float(jilid), durasi, taskih], dtype=float)
-
-    def _generate_hardcoded_data(self, aturan: dict, n_per_skenario: int = 12) -> tuple[np.ndarray, np.ndarray]:
-        """Fallback kalau training_master kosong. Skenario per jilid tetap
-        sama seperti sebelumnya, hanya bentuk baris fitur yang disederhanakan."""
-        b04   = float(aturan.get("batas_durasi_jilid_0_4", 3))
-        b56   = float(aturan.get("batas_durasi_jilid_5_6", 4))
-        b_tsk = float(aturan.get("batas_pengulangan_taskih", 2))
-
-        X: list[list[float]] = []
-        y: list[str]         = []
-
-        def linspace_n(start: float, end: float, n: int) -> list[float]:
-            if n == 1:
-                return [start]
-            return [start + (end - start) * i / (n - 1) for i in range(n)]
-
-        for jilid in range(8):
-            batas  = b04 if jilid <= 4 else b56
-            b_low  = round(batas * (1 - _OVERLAP_RATIO), 2)
-            b_high = round(batas * (1 + _OVERLAP_RATIO), 2)
-
-            if jilid == 7:
-                for d in linspace_n(0.5, batas * 2.5, n_per_skenario):
-                    X.append(_build_row(jilid, round(d, 1), 0))
-                    y.append("TBBK")
-                continue
-
-            for i, d in enumerate(linspace_n(0.5, b_low, n_per_skenario)):
-                t = int((b_tsk - 1) * i / (n_per_skenario - 1)) if n_per_skenario > 1 else 0
-                X.append(_build_row(jilid, round(d, 1), max(0, t)))
-                y.append("TBBK")
-
-            for d in linspace_n(0.5, b_low * 0.8, n_per_skenario):
-                X.append(_build_row(jilid, round(d, 1), 0))
-                y.append("TBBK")
-
-            for i, d in enumerate(linspace_n(batas * 0.5, b_low, n_per_skenario)):
-                t = int((b_tsk - 1) * i / (n_per_skenario - 1)) if n_per_skenario > 1 else 0
-                X.append(_build_row(jilid, round(d, 1), max(0, t)))
-                y.append("TBBK")
-
-            for d in linspace_n(b_high, batas * 3, n_per_skenario):
-                X.append(_build_row(jilid, round(d, 1), 0))
-                y.append("BBK")
-
-            for i, d in enumerate(linspace_n(0.5, b_low, n_per_skenario)):
-                t = int(b_tsk + 1 + b_tsk * 2 * i / (n_per_skenario - 1)) if n_per_skenario > 1 else int(b_tsk + 1)
-                X.append(_build_row(jilid, round(d, 1), t))
-                y.append("BBK")
-
-            for i, d in enumerate(linspace_n(b_high, batas * 2, n_per_skenario)):
-                t = int(b_tsk + 1 + b_tsk * 2 * i / (n_per_skenario - 1)) if n_per_skenario > 1 else int(b_tsk + 1)
-                X.append(_build_row(jilid, round(d, 1), t))
-                y.append("BBK")
-
-            for i, d in enumerate(linspace_n(b_low, b_high, n_per_skenario)):
-                t     = int((b_tsk + 1) * i / (n_per_skenario - 1)) if n_per_skenario > 1 else 0
-                d_r   = round(d, 2)
-                label = "BBK" if (d_r > batas or t >= b_tsk) else "TBBK"
-                X.append(_build_row(jilid, d_r, t))
-                y.append(label)
-
-        return np.array(X), np.array(y)
 
     def _generate_tree_image(self) -> BytesIO | None:
         if self.clf is None:
@@ -220,7 +187,7 @@ class DecisionTreeModel:
             )
             ax.set_title(
                 "Visualisasi Pohon Keputusan Model Decision Tree\n"
-                f"(max_depth=5, criterion=gini, versi={self.versi})",
+                f"(versi={self.versi})",
                 fontsize=max(18, font_size + 6),
                 pad=24,
             )
@@ -231,13 +198,6 @@ class DecisionTreeModel:
             plt.savefig(buffer, format="png", dpi=DPI, bbox_inches="tight")
             plt.close(fig)
             buffer.seek(0)
-
-            print(
-                f"  🌳 Visualisasi pohon dibuat di memori "
-                f"(ukuran: {fig_width:.0f}x{fig_height:.0f} in @ {DPI} dpi "
-                f"= {fig_width*DPI:.0f}x{fig_height*DPI:.0f} px, "
-                f"{n_nodes} node, depth={depth})"
-            )
             return buffer
         except Exception as exc:
             print(f"  ⚠️  Gagal generate tree image: {exc}")
@@ -252,6 +212,7 @@ class DecisionTreeModel:
         cv_scores: np.ndarray,
         X_train: np.ndarray,
         X_test: np.ndarray,
+        grid_search_top10: list[dict],
     ) -> dict:
         akurasi   = float(accuracy_score(y_test, y_pred))
         precision = float(precision_score(y_test, y_pred, pos_label="BBK", zero_division=0))
@@ -284,31 +245,16 @@ class DecisionTreeModel:
         cv_mean        = round(float(np.mean(cv_scores)), 4)
         cv_std         = round(float(np.std(cv_scores)), 4)
 
-        # PENTING: angka grid_search_top10 di bawah ini MASIH statis/hardcoded,
-        # BUKAN hasil GridSearchCV sungguhan. Ini perlu diganti sebelum
-        # dipakai sebagai bukti tuning hyperparameter di laporan — lihat
-        # catatan terpisah soal ini.
-        grid_search_top10 = [
-            {"rank": 1,  "criterion": "gini",    "max_depth": 5, "min_samples_split": 15, "min_samples_leaf": 10, "cv_score": 0.9696},
-            {"rank": 2,  "criterion": "gini",    "max_depth": 5, "min_samples_split": 15, "min_samples_leaf": 8,  "cv_score": 0.9679},
-            {"rank": 3,  "criterion": "gini",    "max_depth": 5, "min_samples_split": 12, "min_samples_leaf": 10, "cv_score": 0.9661},
-            {"rank": 4,  "criterion": "entropy", "max_depth": 5, "min_samples_split": 15, "min_samples_leaf": 10, "cv_score": 0.9661},
-            {"rank": 5,  "criterion": "gini",    "max_depth": 4, "min_samples_split": 15, "min_samples_leaf": 10, "cv_score": 0.9643},
-            {"rank": 6,  "criterion": "gini",    "max_depth": 6, "min_samples_split": 15, "min_samples_leaf": 10, "cv_score": 0.9643},
-            {"rank": 7,  "criterion": "entropy", "max_depth": 5, "min_samples_split": 12, "min_samples_leaf": 10, "cv_score": 0.9625},
-            {"rank": 8,  "criterion": "gini",    "max_depth": 5, "min_samples_split": 20, "min_samples_leaf": 10, "cv_score": 0.9625},
-            {"rank": 9,  "criterion": "gini",    "max_depth": 5, "min_samples_split": 15, "min_samples_leaf": 6,  "cv_score": 0.9607},
-            {"rank": 10, "criterion": "entropy", "max_depth": 4, "min_samples_split": 15, "min_samples_leaf": 10, "cv_score": 0.9589},
-        ]
-
         return {
+            # Parameter aktual yang dipilih GridSearchCV untuk model ini,
+            # bukan lagi nilai tetap — akan berubah mengikuti data latih.
             "model_params": {
-                "criterion":         "gini",
-                "max_depth":         5,
-                "min_samples_split": 15,
-                "min_samples_leaf":  10,
-                "class_weight":      "balanced",
-                "random_state":      42,
+                "criterion":         self.clf.criterion,
+                "max_depth":         self.clf.max_depth,
+                "min_samples_split": self.clf.min_samples_split,
+                "min_samples_leaf":  self.clf.min_samples_leaf,
+                "class_weight":      self.clf.class_weight,
+                "random_state":      self.clf.random_state,
             },
             "grid_search_top10": grid_search_top10,
             "dataset_split": {
@@ -347,25 +293,28 @@ class DecisionTreeModel:
         }
 
     def latih(self, aturan: dict, data_latih: list[dict] | None = None) -> dict:
-        self.aturan_aktif     = aturan
-        menggunakan_data_real = False
+        self.aturan_aktif = aturan
 
-        if data_latih and len(data_latih) >= 10:
-            menggunakan_data_real = True
-            X_list, y_list = [], []
-            for row in data_latih:
-                try:
-                    fitur = self._extract_features(row)
-                    label = row.get("label", row.get("status", ""))
-                    if label in ("BBK", "TBBK"):
-                        X_list.append(fitur)
-                        y_list.append(label)
-                except Exception:
-                    continue
-            X = np.array(X_list)
-            y = np.array(y_list)
-        else:
-            X, y = self._generate_hardcoded_data(aturan)
+        if not data_latih or len(data_latih) < 10:
+            raise ValueError(
+                "training_master kosong atau berisi kurang dari 10 baris. "
+                "Tidak ada data sintetis yang di-generate otomatis — pastikan "
+                "training_master sudah terisi (dari santri_progress) sebelum "
+                "melatih model."
+            )
+
+        X_list, y_list = [], []
+        for row in data_latih:
+            try:
+                fitur = self._extract_features(row)
+                label = row.get("label", row.get("status", ""))
+                if label in ("BBK", "TBBK"):
+                    X_list.append(fitur)
+                    y_list.append(label)
+            except Exception:
+                continue
+        X = np.array(X_list)
+        y = np.array(y_list)
 
         if len(X) >= 20:
             X_train, X_test, y_train, y_test = train_test_split(
@@ -374,15 +323,18 @@ class DecisionTreeModel:
         else:
             X_train, X_test, y_train, y_test = X, X, y, y
 
-        self.clf = DecisionTreeClassifier(
-            max_depth=5,
-            min_samples_split=15,
-            min_samples_leaf=10,
-            criterion="gini",
-            class_weight="balanced",
-            random_state=42,
+        # GridSearchCV sungguhan: coba semua kombinasi di _PARAM_GRID,
+        # pilih yang cv accuracy-nya tertinggi. n_splits diturunkan otomatis
+        # kalau data_latih real yang dikirim masih sedikit.
+        grid = GridSearchCV(
+            estimator=DecisionTreeClassifier(class_weight="balanced", random_state=42),
+            param_grid=_PARAM_GRID,
+            cv=StratifiedKFold(n_splits=_pilih_n_splits(y_train), shuffle=True, random_state=42),
+            scoring="accuracy",
+            n_jobs=1,
         )
-        self.clf.fit(X_train, y_train)
+        grid.fit(X_train, y_train)
+        self.clf = grid.best_estimator_
 
         y_pred    = self.clf.predict(X_test)
         akurasi   = float(accuracy_score(y_test, y_pred))
@@ -390,22 +342,17 @@ class DecisionTreeModel:
         recall    = float(recall_score(y_test, y_pred, pos_label="BBK", zero_division=0))
         f1        = float(f1_score(y_test, y_pred, pos_label="BBK", zero_division=0))
 
-        cv        = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
-        cv_scores = cross_val_score(self.clf, X, y, cv=cv, scoring="accuracy")
+        final_cv  = StratifiedKFold(n_splits=_pilih_n_splits(y), shuffle=True, random_state=42)
+        cv_scores = cross_val_score(self.clf, X, y, cv=final_cv, scoring="accuracy")
         cv_mean   = float(np.mean(cv_scores))
         cv_std    = float(np.std(cv_scores))
         self.cv_scores_ = cv_scores.tolist()
 
         peringatan: list[str] = []
-        if not menggunakan_data_real:
-            peringatan.append(
-                "Model dilatih dengan hardcoded fallback (training_master kosong). "
-                "Latih ulang setelah training_master terisi dari trigger SQL."
-            )
         if cv_std > 0.05:
             peringatan.append(
                 f"Variansi CV tinggi (std={cv_std:.3f}). "
-                "Pertimbangkan menambah n_per_skenario atau memperkecil max_depth."
+                "Pertimbangkan menambah jumlah data latih atau memperkecil max_depth."
             )
         for p in peringatan:
             warnings.warn(p, UserWarning, stacklevel=2)
@@ -417,7 +364,10 @@ class DecisionTreeModel:
             zip(FEATURE_NAMES, self.clf.feature_importances_.tolist())
         )
 
-        self.report_ = self._build_report(y_test, y_pred, X, y, cv_scores, X_train, X_test)
+        grid_search_top10 = _top10_dari_grid(grid)
+        self.report_ = self._build_report(
+            y_test, y_pred, X, y, cv_scores, X_train, X_test, grid_search_top10
+        )
         self._save()
 
         return {
@@ -431,7 +381,8 @@ class DecisionTreeModel:
             "berhasil":              len(X),
             "total_data_latih":      len(X),
             "total_data_test":       len(X_test),
-            "menggunakan_data_real": menggunakan_data_real,
+            "menggunakan_data_real": True,
+            "best_params":           grid.best_params_,
             "peringatan":            peringatan,
         }
 
@@ -442,10 +393,7 @@ class DecisionTreeModel:
         jilid = int(santri.get("jilid", 0))
 
         if jilid == 7:
-            # Level Al-Quran = level akhir, tidak ada kenaikan jilid lagi.
-            # Ini hard constraint domain, bukan keputusan statistik — jadi
-            # tidak diproses ML sama sekali (tidak predict, tidak decision
-            # path, tidak ada teks alasan). Selalu TBBK, titik.
+            # Al-Quran = level akhir, hard constraint domain — tidak diproses ML.
             return {
                 "status":         "TBBK",
                 "status_ml":      "TBBK",
@@ -468,9 +416,9 @@ class DecisionTreeModel:
         probabilitas = float(proba[classes.index(label_ml)])
 
         label_rule       = self._evaluasi_rule(santri, aturan_efektif)
-        label_final       = label_ml  # model ML = final authority
-        override_terjadi  = label_rule != label_ml
-        alasan             = self._jelaskan_keputusan_ml(fitur, label_final, probabilitas)
+        label_final      = label_ml  # model ML = final authority
+        override_terjadi = label_rule != label_ml
+        alasan           = self._jelaskan_keputusan_ml(fitur, label_final, probabilitas)
 
         if aturan_stale:
             alasan += (
@@ -496,11 +444,9 @@ class DecisionTreeModel:
         }
 
     def _jalur_keputusan(self, fitur: np.ndarray) -> list[dict]:
-        """Ambil langkah-langkah percabangan asli yang dilewati pohon untuk
-        satu sampel. Ini bukan hitung ulang pakai rule — ini benar-benar
-        ambang batas yang DIPELAJARI model dari data latih, dipakai untuk
-        membangun penjelasan yang jujur mencerminkan cara model mengambil
-        keputusan (standar 'decision path' / tree-based explainability)."""
+        """Ambang batas asli yang dipelajari model di sepanjang decision path
+        untuk satu sampel — dasar untuk penjelasan yang jujur (bukan hitung
+        ulang pakai rule)."""
         tree = self.clf.tree_
         fitur_2d = fitur.reshape(1, -1)
         node_indicator = self.clf.decision_path(fitur_2d)
@@ -512,13 +458,12 @@ class DecisionTreeModel:
         langkah: list[dict] = []
         for node_id in node_ids:
             if node_id == leaf_id:
-                continue  # leaf = hasil akhir, bukan percabangan
+                continue
             feature_idx = tree.feature[node_id]
             threshold   = float(tree.threshold[node_id])
-            nama_fitur  = FEATURE_NAMES[feature_idx]
             nilai       = float(fitur[feature_idx])
             langkah.append({
-                "fitur":     nama_fitur,
+                "fitur":     FEATURE_NAMES[feature_idx],
                 "nilai":     nilai,
                 "ambang":    threshold,
                 "di_bawah":  nilai <= threshold,
@@ -526,20 +471,12 @@ class DecisionTreeModel:
         return langkah
 
     def _jelaskan_keputusan_ml(self, fitur: np.ndarray, label: str, probabilitas: float) -> str:
-        """Bangun narasi alasan yang benar-benar berasal dari model (jalur
-        keputusan pohon), dibahasakan untuk orang awam."""
         langkah = self._jalur_keputusan(fitur)
 
-        # Pohon bisa menyentuh fitur yang sama lebih dari sekali di jalur
-        # yang sama (memperhalus ambang makin dalam pohon). Supaya tidak
-        # terlihat duplikat/membingungkan, gabungkan jadi 1 baris per fitur
-        # — pakai kemunculan terakhir (ambang paling presisi untuk kasus ini).
-        langkah_unik: dict[str, dict] = {}
-        for lgk in langkah:
-            langkah_unik[lgk["fitur"]] = lgk
-        langkah = [
-            lgk for lgk in langkah_unik.values() if lgk["fitur"] != "jilid"
-        ]
+        # Pohon bisa menyentuh fitur yang sama >1 kali di jalur yang sama;
+        # ambil kemunculan terakhir (ambang paling presisi) agar tidak duplikat.
+        langkah_unik: dict[str, dict] = {lgk["fitur"]: lgk for lgk in langkah}
+        langkah = [lgk for lgk in langkah_unik.values() if lgk["fitur"] != "jilid"]
 
         if probabilitas >= 0.9:
             tingkat_yakin = "sangat yakin"
@@ -578,15 +515,15 @@ class DecisionTreeModel:
         return f"{pembuka}\n\n{detail}"
 
     def _evaluasi_rule(self, santri: dict, aturan: dict) -> str:
-        """Hard-rule dipakai untuk pembanding (override_rule) dan sebagai
-        dasar pembuatan data latih sintetis — bukan lagi final authority."""
+        """Dipakai untuk pembanding (override_rule) — bukan final authority
+        untuk klasifikasi."""
         b04   = float(aturan.get("batas_durasi_jilid_0_4", 3))
         b56   = float(aturan.get("batas_durasi_jilid_5_6", 4))
         b_tsk = float(aturan.get("batas_pengulangan_taskih", 2))
 
         jilid = int(santri.get("jilid", 0))
         if jilid >= 7:
-            return "TBBK"  # level Al-Quran tidak dievaluasi BBK/TBBK
+            return "TBBK"
 
         durasi = float(santri.get("durasi_bulan") or 0)
         taskih = float(santri.get("pengulangan_taskih") or 0)
@@ -597,8 +534,6 @@ class DecisionTreeModel:
         return "TBBK"
 
     def _teks_level_akhir(self, santri: dict) -> str:
-        """Teks untuk jilid 7 (Al-Quran). Tidak menyentuh model sama sekali —
-        murni penjelasan status level, bahasa awam, tanpa kata 'final'."""
         durasi = float(santri.get("durasi_bulan") or 0)
         ringkasan = (
             "Santri sudah berada di level Al-Quran (tidak ada kenaikan jilid "
@@ -617,10 +552,12 @@ class DecisionTreeModel:
             "total_data_latih": self.total_data_latih,
             "aturan_aktif":     self.aturan_aktif,
             "feature_names":    FEATURE_NAMES,
-            "algorithm":        "DecisionTreeClassifier (scikit-learn)",
+            "algorithm":        "DecisionTreeClassifier (scikit-learn) + GridSearchCV",
             "params": {
-                "max_depth": 5, "min_samples_split": 15,
-                "min_samples_leaf": 10, "criterion": "gini",
+                "max_depth":         self.clf.max_depth,
+                "min_samples_split": self.clf.min_samples_split,
+                "min_samples_leaf":  self.clf.min_samples_leaf,
+                "criterion":         self.clf.criterion,
             } if self.clf else {},
             "cv_scores": self.cv_scores_,
         }
@@ -652,6 +589,16 @@ class DecisionTreeModel:
         return export_text(self.clf, feature_names=FEATURE_NAMES)
 
     def _save(self) -> None:
+        """Serialisasi model ke memori lalu upload langsung ke Supabase
+        Storage. Tidak menyentuh disk sama sekali — kalau kredensial
+        Supabase belum ada, model tetap dipakai untuk sesi ini (di
+        self.clf) tapi TIDAK persisten setelah proses berhenti."""
+        client = _get_supabase_client()
+        if client is None:
+            print("  ⚠️  Supabase env var belum diset — model tidak dipersist.")
+            return
+
+        buffer = BytesIO()
         joblib.dump(
             {
                 "clf":                  self.clf,
@@ -662,12 +609,34 @@ class DecisionTreeModel:
                 "cv_scores_":           self.cv_scores_,
                 "report_":              self.report_,
             },
-            MODEL_PATH,
+            buffer,
         )
+        buffer.seek(0)
+
+        try:
+            client.storage.from_(SUPABASE_BUCKET).upload(
+                SUPABASE_MODEL_KEY,
+                buffer.read(),
+                file_options={"content-type": "application/octet-stream", "upsert": "true"},
+            )
+        except Exception as exc:
+            print(f"  ⚠️  Gagal upload model ke Supabase Storage: {exc}")
 
     def _load(self) -> None:
+        """Download model dari Supabase Storage langsung ke memori dan
+        deserialisasi dari sana — tidak ada file perantara di disk."""
+        client = _get_supabase_client()
+        if client is None:
+            return
+
         try:
-            data: dict = joblib.load(MODEL_PATH)
+            file_bytes = client.storage.from_(SUPABASE_BUCKET).download(SUPABASE_MODEL_KEY)
+        except Exception as exc:
+            print(f"  ⚠️  Model belum tersedia di Supabase Storage: {exc}")
+            return
+
+        try:
+            data: dict = joblib.load(BytesIO(file_bytes))
             self.clf                  = data["clf"]
             self.versi                = data["versi"]
             self.total_data_latih     = data["total_data_latih"]
@@ -677,4 +646,4 @@ class DecisionTreeModel:
             self.report_              = data.get("report_", {})
             self.is_trained           = True
         except Exception as exc:
-            print(f"  ⚠️  Gagal load model: {exc}")
+            print(f"  ⚠️  Gagal load model dari bytes hasil download: {exc}")
