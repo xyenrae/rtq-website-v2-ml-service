@@ -2,11 +2,6 @@ from __future__ import annotations
 
 from dotenv import load_dotenv
 
-# Load .env untuk development lokal. Di Vercel ini no-op (tidak ada
-# file .env yang ikut ke-deploy) karena env var sudah disuntikkan
-# langsung oleh platform — harus dipanggil SEBELUM import model,
-# supaya SUPABASE_URL/SUPABASE_SERVICE_ROLE_KEY sudah ada di
-# os.environ saat model.py membuat Supabase client
 load_dotenv()
 
 from flask import Flask, jsonify, request, send_file
@@ -17,32 +12,49 @@ from model import DecisionTreeModel
 app = Flask(__name__)
 CORS(app)
 
-_model = DecisionTreeModel()
+# Cache in-memory per aturan_id. Di Vercel (serverless) cache ini bisa
+# hilang tiap cold start — tidak masalah, karena get_model() otomatis
+# _load() ulang dari Supabase Storage pakai aturan_id yang diminta.
+_models: dict[str, DecisionTreeModel] = {}
+
+
+def get_model(aturan_id: str) -> DecisionTreeModel:
+    if aturan_id not in _models:
+        m = DecisionTreeModel()
+        m._load(aturan_id)  # boleh gagal (belum pernah dilatih) — is_trained tetap False
+        _models[aturan_id] = m
+    return _models[aturan_id]
+
+
+def _extract_aturan_id(body: dict, aturan: dict | None) -> str | None:
+    if aturan and aturan.get("id"):
+        return aturan["id"]
+    return body.get("aturan_id")
 
 
 @app.get("/health")
 def health():
     return jsonify({
-        "status":           "ok",
-        "model_trained":    _model.is_trained,
-        "model_versi":      _model.versi,
-        "total_data_latih": _model.total_data_latih,
+        "status": "ok",
+        "models_cached": list(_models.keys()),
     })
 
 
 @app.post("/klasifikasi")
 def klasifikasi():
     body: dict = request.get_json(force=True) or {}
-
-    # 'aturan' adalah aturan_capaian yang sedang is_active=true di DB,
-    # WAJIB dikirim oleh caller (lihat mlClient.ts mlKlasifikasi).
-    # Tanpa ini, endpoint tidak punya cara tahu aturan mana yang aktif
-    # SEKARANG — dan akan diam-diam memakai aturan hasil training
-    # terakhir, yang bisa berbeda dari aturan aktif di DB.
     aturan: dict | None = body.pop("aturan", None)
 
+    aturan_id = _extract_aturan_id(body, aturan)
+    if not aturan_id:
+        return jsonify({"error": "aturan.id (atau aturan_id) wajib dikirim"}), 400
+
+    model = get_model(aturan_id)
+    if not model.is_trained:
+        return jsonify({"error": f"Model untuk aturan_id={aturan_id} belum pernah dilatih."}), 400
+
     try:
-        return jsonify(_model.klasifikasi(body, aturan=aturan))
+        return jsonify(model.klasifikasi(body, aturan=aturan))
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     except Exception as exc:
@@ -53,10 +65,18 @@ def klasifikasi():
 def klasifikasi_batch():
     body: dict        = request.get_json(force=True) or {}
     santri_list: list = body.get("santri_list", [])
-    aturan: dict | None = body.get("aturan")  # aturan aktif, sama untuk semua santri dalam batch
+    aturan: dict | None = body.get("aturan")
 
     if not isinstance(santri_list, list):
         return jsonify({"error": "santri_list harus berupa array"}), 400
+
+    aturan_id = _extract_aturan_id(body, aturan)
+    if not aturan_id:
+        return jsonify({"error": "aturan.id (atau aturan_id) wajib dikirim"}), 400
+
+    model = get_model(aturan_id)
+    if not model.is_trained:
+        return jsonify({"error": f"Model untuk aturan_id={aturan_id} belum pernah dilatih."}), 400
 
     hasil: list[dict] = []
     berhasil = 0
@@ -65,7 +85,7 @@ def klasifikasi_batch():
     for santri in santri_list:
         santri_id = santri.get("id", "")
         try:
-            res = _model.klasifikasi(santri, aturan=aturan)
+            res = model.klasifikasi(santri, aturan=aturan)
             hasil.append({"id": santri_id, "success": True, **res})
             berhasil += 1
         except Exception as exc:
@@ -89,46 +109,60 @@ def latih():
         if key not in aturan:
             return jsonify({"error": f"Field aturan.{key} wajib diisi"}), 400
 
+    aturan_id = aturan.get("id") or body.get("aturan_id")
+    if not aturan_id:
+        return jsonify({"error": "aturan.id (atau aturan_id) wajib diisi"}), 400
+
     try:
-        return jsonify(_model.latih(aturan, data_latih=data_latih))
+        model = DecisionTreeModel()
+        hasil = model.latih(aturan, data_latih=data_latih, aturan_id=aturan_id)
+        _models[aturan_id] = model  # update cache supaya request berikutnya langsung dapat versi baru
+        return jsonify(hasil)
     except Exception as exc:
         return jsonify({"error": f"Gagal melatih model: {exc}"}), 500
 
 
 @app.get("/model/info")
 def model_info():
-    return jsonify(_model.get_info())
+    aturan_id = request.args.get("aturan_id")
+    if not aturan_id:
+        return jsonify({"error": "query param aturan_id wajib diisi"}), 400
+    return jsonify(get_model(aturan_id).get_info())
 
 
 @app.get("/model/feature-importance")
 def feature_importance():
+    aturan_id = request.args.get("aturan_id")
+    if not aturan_id:
+        return jsonify({"error": "query param aturan_id wajib diisi"}), 400
     try:
-        return jsonify(_model.get_feature_importance())
+        return jsonify(get_model(aturan_id).get_feature_importance())
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
 
 
 @app.get("/model/report")
 def model_report():
-    """
-    Mengembalikan laporan lengkap hasil pelatihan model sesuai Bab 4.1.3.
-    """
+    aturan_id = request.args.get("aturan_id")
+    if not aturan_id:
+        return jsonify({"error": "query param aturan_id wajib diisi"}), 400
     try:
-        return jsonify(_model.get_report())
+        return jsonify(get_model(aturan_id).get_report())
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
 
 
 @app.get("/model/tree-image")
 def tree_image():
-    """
-    Mengembalikan file PNG visualisasi pohon keputusan, di-generate
-    on-demand di memori (BytesIO) — TIDAK pernah ditulis ke disk.
-    """
-    if not _model.is_trained:
+    aturan_id = request.args.get("aturan_id")
+    if not aturan_id:
+        return jsonify({"error": "query param aturan_id wajib diisi"}), 400
+
+    model = get_model(aturan_id)
+    if not model.is_trained:
         return jsonify({"error": "Model belum dilatih."}), 404
 
-    buffer = _model._generate_tree_image()
+    buffer = model._generate_tree_image()
     if buffer is None:
         return jsonify({"error": "Gagal membuat visualisasi pohon."}), 500
 
@@ -142,11 +176,11 @@ def tree_image():
 
 @app.get("/model/tree-text")
 def tree_text():
-    """
-    Mengembalikan representasi teks ASCII dari pohon keputusan.
-    """
+    aturan_id = request.args.get("aturan_id")
+    if not aturan_id:
+        return jsonify({"error": "query param aturan_id wajib diisi"}), 400
     try:
-        return jsonify({"tree_text": _model.get_tree_text()})
+        return jsonify({"tree_text": get_model(aturan_id).get_tree_text()})
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
 

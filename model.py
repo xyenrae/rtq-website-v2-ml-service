@@ -29,19 +29,10 @@ FEATURE_NAMES: list[str] = [
     "pengulangan_taskih",
 ]
 
-# Model disimpan langsung ke Supabase Storage lewat BytesIO — tidak pernah
-# ditulis ke disk lokal. Ini menghindari ketergantungan pada folder /tmp
-# yang tidak selalu ada/writable di semua environment (Vercel, Windows, dll).
 SUPABASE_URL          = os.environ.get("SUPABASE_URL")
 SUPABASE_SERVICE_KEY  = os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
 SUPABASE_BUCKET       = os.environ.get("SUPABASE_MODEL_BUCKET", "models")
-SUPABASE_MODEL_KEY    = "model.joblib"
 
-# Ruang pencarian hyperparameter untuk GridSearchCV. class_weight dan
-# random_state sengaja tidak dimasukkan grid — keduanya kebutuhan domain
-# (data timpang BBK/TBBK) dan reproducibility, bukan sesuatu yang perlu
-# "dicari". n_jobs=1 di GridSearchCV (bukan -1) karena serverless Vercel
-# cuma dapat 1 vCPU; paralelisme proses malah nambah overhead.
 _PARAM_GRID: dict[str, list] = {
     "criterion":          ["gini", "entropy"],
     "max_depth":          [3, 4, 5, 6],
@@ -56,10 +47,14 @@ def _get_supabase_client() -> Client | None:
     return create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
 
 
+def _storage_key(aturan_id: str) -> str:
+    """Tiap aturan_capaian.id punya file model sendiri di Storage.
+    Ini yang membuat 'set aktif' ke aturan lama bisa memanggil balik
+    model lamanya tanpa training ulang."""
+    return f"{aturan_id}.joblib"
+
+
 def _pilih_n_splits(y: np.ndarray, target: int = 5) -> int:
-    """StratifiedKFold butuh n_splits <= jumlah anggota kelas paling sedikit.
-    Turunkan otomatis di bawah target kalau dataset (terutama data_latih
-    real yang baru sedikit) belum cukup besar untuk 5-fold."""
     counts = Counter(y)
     if not counts:
         return 2
@@ -67,8 +62,6 @@ def _pilih_n_splits(y: np.ndarray, target: int = 5) -> int:
 
 
 def _top10_dari_grid(grid: GridSearchCV) -> list[dict]:
-    """Ambil 10 kombinasi hyperparameter terbaik dari hasil GridSearchCV
-    yang benar-benar dijalankan (cv_results_), bukan angka statis."""
     hasil = grid.cv_results_
     kombinasi = sorted(
         zip(hasil["params"], hasil["mean_test_score"]),
@@ -89,7 +82,6 @@ def _buat_versi(aturan: dict) -> str:
 
 
 def _format_durasi_bulan(durasi: float) -> str:
-    """Konsisten dengan formatDurasiBulan di lib/format.ts (TypeScript)."""
     total_hari = round(durasi * 30)
     tahun = total_hari // 360
     sisa_hari = total_hari % 360
@@ -126,7 +118,12 @@ def _format_nilai_fitur(nama_fitur: str, nilai: float) -> str:
 
 
 class DecisionTreeModel:
-    def __init__(self) -> None:
+    """Satu instance = satu model milik satu aturan_id.
+    TIDAK ada lagi auto-load di __init__ — pemanggil (app.py) yang
+    menentukan aturan_id mana yang mau di-load lewat _load(aturan_id)."""
+
+    def __init__(self, aturan_id: str | None = None) -> None:
+        self.aturan_id:             str | None = aturan_id
         self.clf: DecisionTreeClassifier | None = None
         self.is_trained:           bool  = False
         self.versi:                str   = "belum-dilatih"
@@ -135,8 +132,10 @@ class DecisionTreeModel:
         self.feature_importances_: list[tuple[str, float]] = []
         self.cv_scores_:           list[float] = []
         self.report_: dict = {}
+        self.trained_at:           str | None = None
 
-        self._load()
+        if aturan_id:
+            self._load(aturan_id)
 
     def _extract_features(self, santri: dict) -> np.ndarray:
         jilid  = int(santri.get("jilid", 0))
@@ -246,8 +245,6 @@ class DecisionTreeModel:
         cv_std         = round(float(np.std(cv_scores)), 4)
 
         return {
-            # Parameter aktual yang dipilih GridSearchCV untuk model ini,
-            # bukan lagi nilai tetap — akan berubah mengikuti data latih.
             "model_params": {
                 "criterion":         self.clf.criterion,
                 "max_depth":         self.clf.max_depth,
@@ -292,7 +289,13 @@ class DecisionTreeModel:
             "tree_image_path": None,
         }
 
-    def latih(self, aturan: dict, data_latih: list[dict] | None = None) -> dict:
+    def latih(self, aturan: dict, data_latih: list[dict] | None = None, aturan_id: str | None = None) -> dict:
+        """aturan_id WAJIB diisi (atau sudah ada di self.aturan_id) supaya
+        hasil training tersimpan ke key Storage yang benar."""
+        self.aturan_id = aturan_id or self.aturan_id or aturan.get("id")
+        if not self.aturan_id:
+            raise ValueError("aturan_id wajib diisi untuk melatih & menyimpan model.")
+
         self.aturan_aktif = aturan
 
         if not data_latih or len(data_latih) < 10:
@@ -323,9 +326,6 @@ class DecisionTreeModel:
         else:
             X_train, X_test, y_train, y_test = X, X, y, y
 
-        # GridSearchCV sungguhan: coba semua kombinasi di _PARAM_GRID,
-        # pilih yang cv accuracy-nya tertinggi. n_splits diturunkan otomatis
-        # kalau data_latih real yang dikirim masih sedikit.
         grid = GridSearchCV(
             estimator=DecisionTreeClassifier(class_weight="balanced", random_state=42),
             param_grid=_PARAM_GRID,
@@ -368,6 +368,10 @@ class DecisionTreeModel:
         self.report_ = self._build_report(
             y_test, y_pred, X, y, cv_scores, X_train, X_test, grid_search_top10
         )
+
+        import datetime
+        self.trained_at = datetime.datetime.utcnow().isoformat()
+
         self._save()
 
         return {
@@ -393,7 +397,6 @@ class DecisionTreeModel:
         jilid = int(santri.get("jilid", 0))
 
         if jilid == 7:
-            # Al-Quran = level akhir, hard constraint domain — tidak diproses ML.
             return {
                 "status":         "TBBK",
                 "status_ml":      "TBBK",
@@ -405,6 +408,10 @@ class DecisionTreeModel:
                 "model_versi":    self.versi,
             }
 
+        # aturan_stale sekarang jauh lebih jarang terjadi, karena model yang
+        # di-load memang SUDAH spesifik untuk aturan_id yang sedang aktif.
+        # Tetap dipertahankan sebagai pengaman kalau caller kirim aturan
+        # yang tidak konsisten dengan aturan_aktif yang tersimpan di model.
         aturan_efektif = aturan if aturan else self.aturan_aktif
         aturan_stale   = bool(aturan) and aturan != self.aturan_aktif
 
@@ -416,7 +423,7 @@ class DecisionTreeModel:
         probabilitas = float(proba[classes.index(label_ml)])
 
         label_rule       = self._evaluasi_rule(santri, aturan_efektif)
-        label_final      = label_ml  # model ML = final authority
+        label_final      = label_ml
         override_terjadi = label_rule != label_ml
         alasan           = self._jelaskan_keputusan_ml(fitur, label_final, probabilitas)
 
@@ -444,9 +451,6 @@ class DecisionTreeModel:
         }
 
     def _jalur_keputusan(self, fitur: np.ndarray) -> list[dict]:
-        """Ambang batas asli yang dipelajari model di sepanjang decision path
-        untuk satu sampel — dasar untuk penjelasan yang jujur (bukan hitung
-        ulang pakai rule)."""
         tree = self.clf.tree_
         fitur_2d = fitur.reshape(1, -1)
         node_indicator = self.clf.decision_path(fitur_2d)
@@ -473,8 +477,6 @@ class DecisionTreeModel:
     def _jelaskan_keputusan_ml(self, fitur: np.ndarray, label: str, probabilitas: float) -> str:
         langkah = self._jalur_keputusan(fitur)
 
-        # Pohon bisa menyentuh fitur yang sama >1 kali di jalur yang sama;
-        # ambil kemunculan terakhir (ambang paling presisi) agar tidak duplikat.
         langkah_unik: dict[str, dict] = {lgk["fitur"]: lgk for lgk in langkah}
         langkah = [lgk for lgk in langkah_unik.values() if lgk["fitur"] != "jilid"]
 
@@ -515,8 +517,6 @@ class DecisionTreeModel:
         return f"{pembuka}\n\n{detail}"
 
     def _evaluasi_rule(self, santri: dict, aturan: dict) -> str:
-        """Dipakai untuk pembanding (override_rule) — bukan final authority
-        untuk klasifikasi."""
         b04   = float(aturan.get("batas_durasi_jilid_0_4", 3))
         b56   = float(aturan.get("batas_durasi_jilid_5_6", 4))
         b_tsk = float(aturan.get("batas_pengulangan_taskih", 2))
@@ -547,8 +547,10 @@ class DecisionTreeModel:
 
     def get_info(self) -> dict:
         return {
+            "aturan_id":        self.aturan_id,
             "is_trained":       self.is_trained,
             "versi":            self.versi,
+            "trained_at":       self.trained_at,
             "total_data_latih": self.total_data_latih,
             "aturan_aktif":     self.aturan_aktif,
             "feature_names":    FEATURE_NAMES,
@@ -589,10 +591,11 @@ class DecisionTreeModel:
         return export_text(self.clf, feature_names=FEATURE_NAMES)
 
     def _save(self) -> None:
-        """Serialisasi model ke memori lalu upload langsung ke Supabase
-        Storage. Tidak menyentuh disk sama sekali — kalau kredensial
-        Supabase belum ada, model tetap dipakai untuk sesi ini (di
-        self.clf) tapi TIDAK persisten setelah proses berhenti."""
+        """Upload ke key khusus milik self.aturan_id — bukan key global lagi."""
+        if not self.aturan_id:
+            print("  ⚠️  aturan_id kosong — model tidak dipersist.")
+            return
+
         client = _get_supabase_client()
         if client is None:
             print("  ⚠️  Supabase env var belum diset — model tidak dipersist.")
@@ -601,8 +604,10 @@ class DecisionTreeModel:
         buffer = BytesIO()
         joblib.dump(
             {
+                "aturan_id":            self.aturan_id,
                 "clf":                  self.clf,
                 "versi":                self.versi,
+                "trained_at":           self.trained_at,
                 "total_data_latih":     self.total_data_latih,
                 "aturan_aktif":         self.aturan_aktif,
                 "feature_importances_": self.feature_importances_,
@@ -615,35 +620,40 @@ class DecisionTreeModel:
 
         try:
             client.storage.from_(SUPABASE_BUCKET).upload(
-                SUPABASE_MODEL_KEY,
+                _storage_key(self.aturan_id),
                 buffer.read(),
                 file_options={"content-type": "application/octet-stream", "upsert": "true"},
             )
         except Exception as exc:
             print(f"  ⚠️  Gagal upload model ke Supabase Storage: {exc}")
 
-    def _load(self) -> None:
-        """Download model dari Supabase Storage langsung ke memori dan
-        deserialisasi dari sana — tidak ada file perantara di disk."""
+    def _load(self, aturan_id: str) -> bool:
+        """Download model milik aturan_id tertentu. Return True kalau berhasil
+        (artinya model ini sudah pernah dilatih dan bisa langsung dipakai),
+        False kalau belum ada (aturan baru, belum pernah training)."""
+        self.aturan_id = aturan_id
         client = _get_supabase_client()
         if client is None:
-            return
+            return False
 
         try:
-            file_bytes = client.storage.from_(SUPABASE_BUCKET).download(SUPABASE_MODEL_KEY)
-        except Exception as exc:
-            print(f"  ⚠️  Model belum tersedia di Supabase Storage: {exc}")
-            return
+            file_bytes = client.storage.from_(SUPABASE_BUCKET).download(_storage_key(aturan_id))
+        except Exception:
+            # Wajar terjadi untuk aturan yang belum pernah dilatih — bukan error fatal.
+            return False
 
         try:
             data: dict = joblib.load(BytesIO(file_bytes))
             self.clf                  = data["clf"]
             self.versi                = data["versi"]
+            self.trained_at           = data.get("trained_at")
             self.total_data_latih     = data["total_data_latih"]
             self.aturan_aktif         = data.get("aturan_aktif", {})
             self.feature_importances_ = data.get("feature_importances_", [])
             self.cv_scores_           = data.get("cv_scores_", [])
             self.report_              = data.get("report_", {})
             self.is_trained           = True
+            return True
         except Exception as exc:
             print(f"  ⚠️  Gagal load model dari bytes hasil download: {exc}")
+            return False
